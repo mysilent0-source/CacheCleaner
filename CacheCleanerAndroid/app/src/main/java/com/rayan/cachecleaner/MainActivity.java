@@ -1,17 +1,22 @@
 package com.rayan.cachecleaner;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.app.AppOpsManager;
 import android.app.usage.StorageStats;
 import android.app.usage.StorageStatsManager;
 import android.content.ActivityNotFoundException;
+import android.content.ComponentName;
 import android.content.Intent;
+import android.content.ServiceConnection;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.IBinder;
 import android.os.Process;
+import android.os.StatFs;
 import android.os.UserHandle;
 import android.provider.Settings;
 import android.os.storage.StorageManager;
@@ -27,35 +32,82 @@ import android.widget.TextView;
 import java.io.IOException;
 import java.text.DecimalFormat;
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
+import rikka.shizuku.Shizuku;
+
 public class MainActivity extends Activity {
-    private static final int REQUEST_CLEAR_CACHE = 4102;
+    private static final int REQUEST_SHIZUKU_PERMISSION = 4103;
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final android.os.Handler mainHandler = new android.os.Handler();
 
     private TextView usageStatus;
-    private TextView storageStatus;
+    private TextView shizukuStatus;
     private TextView totalText;
     private TextView detailsText;
     private TextView noteText;
     private Button scanButton;
     private Button deleteButton;
     private Button usageButton;
-    private Button storageButton;
+    private Button shizukuButton;
 
     private long lastCacheBytes = -1L;
-    private int scannedApps = 0;
-    private int appsWithCache = 0;
+    private long availableBeforeCleanup = -1L;
+    private long pendingTargetBytes = -1L;
     private boolean scanning = false;
+    private boolean cleanupPending = false;
+    private boolean serviceBound = false;
+    private ICacheCleanerService remoteService;
+
+    private final Shizuku.OnRequestPermissionResultListener permissionListener = (requestCode, grantResult) -> {
+        if (requestCode != REQUEST_SHIZUKU_PERMISSION) return;
+        if (grantResult == PackageManager.PERMISSION_GRANTED) {
+            refreshPermissions();
+            if (cleanupPending) bindCleanerService();
+        } else {
+            cleanupPending = false;
+            detailsText.setText("لم يتم منح منظّف الكاش إذن Shizuku. افتح Shizuku واسمح للتطبيق من قائمة التطبيقات المعتمدة.");
+            refreshPermissions();
+        }
+    };
+
+    private final Shizuku.OnBinderReceivedListener binderReceivedListener = this::refreshPermissions;
+    private final Shizuku.OnBinderDeadListener binderDeadListener = this::refreshPermissions;
+
+    private final ServiceConnection userServiceConnection = new ServiceConnection() {
+        @Override
+        public void onServiceConnected(ComponentName name, IBinder binder) {
+            remoteService = ICacheCleanerService.Stub.asInterface(binder);
+            serviceBound = true;
+            if (cleanupPending) executeCleanup();
+            refreshPermissions();
+        }
+
+        @Override
+        public void onServiceDisconnected(ComponentName name) {
+            remoteService = null;
+            serviceBound = false;
+            refreshPermissions();
+        }
+    };
+
+    private Shizuku.UserServiceArgs userServiceArgs() {
+        return new Shizuku.UserServiceArgs(
+                new ComponentName(getPackageName(), CacheCleanerUserService.class.getName()))
+                .daemon(false)
+                .processNameSuffix("cachecleaner")
+                .tag("CacheCleanerShizukuService")
+                .version(2);
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        Shizuku.addRequestPermissionResultListener(permissionListener);
+        Shizuku.addBinderReceivedListenerSticky(binderReceivedListener);
+        Shizuku.addBinderDeadListener(binderDeadListener);
         buildUi();
         refreshPermissions();
     }
@@ -68,8 +120,15 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        super.onDestroy();
+        Shizuku.removeRequestPermissionResultListener(permissionListener);
+        Shizuku.removeBinderReceivedListener(binderReceivedListener);
+        Shizuku.removeBinderDeadListener(binderDeadListener);
+        if (serviceBound) {
+            try { Shizuku.unbindUserService(userServiceArgs(), userServiceConnection, false); }
+            catch (RuntimeException ignored) { }
+        }
         executor.shutdownNow();
+        super.onDestroy();
     }
 
     private void buildUi() {
@@ -85,8 +144,7 @@ public class MainActivity extends Activity {
 
         TextView title = text("منظّف الكاش", 27, Color.rgb(25, 45, 38), true);
         root.addView(title, matchWrap());
-
-        TextView subtitle = text("يفحص كاش التطبيقات المثبّتة ويعرض الحجم قبل طلب التنظيف من أندرويد.", 15,
+        TextView subtitle = text("يفحص كاش التطبيقات المثبّتة، ثم يطلب من نظام أندرويد تحرير أكبر قدر ممكن من الكاش عبر Shizuku.", 15,
                 Color.rgb(91, 103, 97), false);
         LinearLayout.LayoutParams subParams = matchWrap();
         subParams.topMargin = dp(8);
@@ -101,73 +159,81 @@ public class MainActivity extends Activity {
         cardParams.topMargin = dp(24);
         root.addView(card, cardParams);
 
-        TextView totalLabel = text("إجمالي الكاش الذي أبلغ عنه أندرويد", 14, Color.GRAY, false);
-        card.addView(totalLabel, matchWrap());
+        card.addView(text("إجمالي الكاش الذي أبلغ عنه أندرويد", 14, Color.GRAY, false), matchWrap());
         totalText = text("لم يتم الفحص بعد", 31, Color.rgb(20, 130, 92), true);
         LinearLayout.LayoutParams totalParams = matchWrap();
         totalParams.topMargin = dp(8);
         card.addView(totalText, totalParams);
-        detailsText = text("افحص التطبيقات لمعرفة الحجم التقريبي.", 13, Color.DKGRAY, false);
+        detailsText = text("افحص التطبيقات لمعرفة حجم الكاش الذي أبلغ عنه النظام.", 13, Color.DKGRAY, false);
         LinearLayout.LayoutParams detailsParams = matchWrap();
         detailsParams.topMargin = dp(8);
         card.addView(detailsText, detailsParams);
 
         usageStatus = text("إذن قراءة أحجام التطبيقات: غير مفعّل", 14, Color.rgb(100, 75, 20), true);
-        storageStatus = text("إذن التنظيف: غير مفعّل", 14, Color.rgb(100, 75, 20), true);
+        shizukuStatus = text("Shizuku: غير متصل", 14, Color.rgb(100, 75, 20), true);
         LinearLayout.LayoutParams status1 = matchWrap(); status1.topMargin = dp(20);
         root.addView(usageStatus, status1);
         LinearLayout.LayoutParams status2 = matchWrap(); status2.topMargin = dp(8);
-        root.addView(storageStatus, status2);
+        root.addView(shizukuStatus, status2);
 
         usageButton = button("تفعيل إذن قراءة أحجام التطبيقات");
         LinearLayout.LayoutParams b1 = matchWrap(); b1.topMargin = dp(12);
         root.addView(usageButton, b1);
         usageButton.setOnClickListener(v -> openUsageSettings());
 
-        storageButton = button("تفعيل إذن إدارة الملفات للتنظيف");
+        shizukuButton = button("ربط Shizuku ومنح الإذن للتطبيق");
         LinearLayout.LayoutParams b2 = matchWrap(); b2.topMargin = dp(8);
-        root.addView(storageButton, b2);
-        storageButton.setOnClickListener(v -> openAllFilesSettings());
+        root.addView(shizukuButton, b2);
+        shizukuButton.setOnClickListener(v -> connectShizuku());
 
         scanButton = button("فحص الكاش الآن");
         LinearLayout.LayoutParams b3 = matchWrap(); b3.topMargin = dp(22);
         root.addView(scanButton, b3);
         scanButton.setOnClickListener(v -> startScan());
 
-        deleteButton = button("حذف الكاش عبر أندرويد");
+        deleteButton = button("حذف أكبر قدر ممكن من الكاش عبر Shizuku");
         deleteButton.setBackgroundColor(Color.rgb(20, 130, 92));
         deleteButton.setTextColor(Color.WHITE);
         LinearLayout.LayoutParams b4 = matchWrap(); b4.topMargin = dp(10);
         root.addView(deleteButton, b4);
-        deleteButton.setOnClickListener(v -> requestSystemCacheClear());
+        deleteButton.setOnClickListener(v -> confirmCleanup());
 
         noteText = text(
-                "مهم: الرقم هو مجموع cacheBytes الذي يتيحه أندرويد للتطبيقات التي أمكن فحصها. نافذة التنظيف الرسمية قد تزيل كاشاً خارجياً قابلاً للمسح فقط؛ لذلك قد تكون المساحة المسترجعة أقل من الرقم المعروض. لن يحذف التطبيق بيانات التطبيقات أو الحسابات أو الصور الشخصية.",
+                "مهم: يستخدم التطبيق أمر أندرويد الرسمي pm trim-caches عبر Shizuku. يحذف النظام ملفات الكاش المؤهلة حسب سياسة التخزين وترتيب آخر استخدام، وقد لا يزيل كل الكاش. الرقم المعروض تقدير من StorageStatsManager، وليس وعداً بالمساحة التي ستُسترجع. لا يحذف التطبيق بيانات التطبيقات أو الحسابات أو الصور الشخصية.",
                 13, Color.rgb(90, 97, 93), false);
         LinearLayout.LayoutParams noteParams = matchWrap();
         noteParams.topMargin = dp(22);
         root.addView(noteText, noteParams);
 
-        TextView footer = text("لا إنترنت • لا إعلانات • لا حسابات", 12, Color.GRAY, false);
+        TextView footer = text("لا إنترنت • لا إعلانات • لا حسابات • لا يحتاج Root", 12, Color.GRAY, false);
         footer.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams footerParams = matchWrap(); footerParams.topMargin = dp(26);
         root.addView(footer, footerParams);
-
         setContentView(scroll);
     }
 
     private void refreshPermissions() {
+        if (usageStatus == null) return;
         boolean usage = hasUsageAccess();
-        boolean allFiles = hasAllFilesAccess();
+        boolean running = isShizukuRunning();
+        boolean granted = running && hasShizukuPermission();
         usageStatus.setText(usage ? "✓ إذن قراءة أحجام التطبيقات مفعّل" : "١) إذن قراءة أحجام التطبيقات غير مفعّل");
         usageStatus.setTextColor(usage ? Color.rgb(20, 130, 92) : Color.rgb(140, 92, 20));
-        storageStatus.setText(allFiles ? "✓ إذن إدارة الملفات مفعّل" : "٢) إذن إدارة الملفات غير مفعّل");
-        storageStatus.setTextColor(allFiles ? Color.rgb(20, 130, 92) : Color.rgb(140, 92, 20));
+        if (!running) {
+            shizukuStatus.setText("٢) Shizuku غير متصل. افتح Shizuku وشغّل الخدمة عبر التصحيح اللاسلكي.");
+            shizukuStatus.setTextColor(Color.rgb(140, 92, 20));
+        } else if (!granted) {
+            shizukuStatus.setText("٢) Shizuku يعمل، لكن التطبيق لم يحصل على الإذن بعد.");
+            shizukuStatus.setTextColor(Color.rgb(140, 92, 20));
+        } else {
+            shizukuStatus.setText("✓ Shizuku متصل وإذن التطبيق مفعّل (UID " + safeShizukuUid() + ")");
+            shizukuStatus.setTextColor(Color.rgb(20, 130, 92));
+        }
         usageButton.setEnabled(!usage);
-        storageButton.setEnabled(!allFiles);
+        shizukuButton.setEnabled(true);
         scanButton.setEnabled(!scanning && usage);
-        deleteButton.setEnabled(!scanning && allFiles && lastCacheBytes >= 0L);
-        deleteButton.setAlpha((allFiles && lastCacheBytes >= 0L) ? 1f : 0.55f);
+        deleteButton.setEnabled(!scanning && usage && granted && lastCacheBytes > 0L);
+        deleteButton.setAlpha((!scanning && usage && granted && lastCacheBytes > 0L) ? 1f : 0.55f);
     }
 
     private boolean hasUsageAccess() {
@@ -177,38 +243,54 @@ public class MainActivity extends Activity {
         return mode == AppOpsManager.MODE_ALLOWED;
     }
 
-    private boolean hasAllFilesAccess() {
-        return Environment.isExternalStorageManager();
+    private boolean isShizukuRunning() {
+        try { return Shizuku.pingBinder(); }
+        catch (RuntimeException e) { return false; }
+    }
+
+    private boolean hasShizukuPermission() {
+        if (!isShizukuRunning()) return false;
+        try { return Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED; }
+        catch (RuntimeException e) { return false; }
+    }
+
+    private int safeShizukuUid() {
+        try { return Shizuku.getUid(); }
+        catch (RuntimeException e) { return -1; }
     }
 
     private void openUsageSettings() {
-        try {
-            startActivity(new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS));
-        } catch (ActivityNotFoundException e) {
-            startActivity(new Intent(Settings.ACTION_SETTINGS));
-        }
+        try { startActivity(new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)); }
+        catch (ActivityNotFoundException e) { startActivity(new Intent(Settings.ACTION_SETTINGS)); }
     }
 
-    private void openAllFilesSettings() {
+    private void connectShizuku() {
+        if (!isShizukuRunning()) {
+            Intent launch = getPackageManager().getLaunchIntentForPackage("moe.shizuku.privileged.api");
+            if (launch != null) startActivity(launch);
+            else detailsText.setText("لم يتم العثور على تطبيق Shizuku. ثبّته وشغّل الخدمة أولاً.");
+            return;
+        }
+        if (hasShizukuPermission()) {
+            detailsText.setText("Shizuku متصل والإذن مفعّل. أعد الفحص ثم اضغط حذف الكاش.");
+            refreshPermissions();
+            return;
+        }
         try {
-            Intent intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                    Uri.parse("package:" + getPackageName()));
-            startActivity(intent);
-        } catch (ActivityNotFoundException e) {
-            startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+            Shizuku.requestPermission(REQUEST_SHIZUKU_PERMISSION);
+            detailsText.setText("وافق على طلب الإذن الذي سيظهر من Shizuku.");
+        } catch (RuntimeException e) {
+            detailsText.setText("تعذّر طلب إذن Shizuku: " + e.getMessage());
         }
     }
 
     private void startScan() {
-        if (!hasUsageAccess()) {
-            openUsageSettings();
-            return;
-        }
+        if (!hasUsageAccess()) { openUsageSettings(); return; }
         if (scanning) return;
         scanning = true;
         scanButton.setText("جارٍ فحص التطبيقات...");
         totalText.setText("جارٍ الفحص…");
-        detailsText.setText("قد يستغرق الفحص بعض الوقت حسب عدد التطبيقات.");
+        detailsText.setText("يتم فحص أحجام الكاش للتطبيقات التي يسمح النظام بقراءتها.");
         refreshPermissions();
 
         executor.execute(() -> {
@@ -227,16 +309,14 @@ public class MainActivity extends Activity {
                     StorageStats stats = statsManager.queryStatsForPackage(
                             StorageManager.UUID_DEFAULT, app.packageName, user);
                     long cache = Math.max(0L, stats.getCacheBytes());
-                    total += cache;
+                    total = safeAdd(total, cache);
                     scanned++;
                     if (cache > 0L) {
                         withCache++;
                         CharSequence label = pm.getApplicationLabel(app);
                         results.add(new AppCache(label == null ? app.packageName : label.toString(), cache));
                     }
-                } catch (PackageManager.NameNotFoundException | IOException | SecurityException e) {
-                    failed++;
-                } catch (RuntimeException e) {
+                } catch (PackageManager.NameNotFoundException | IOException | RuntimeException e) {
                     failed++;
                 }
             }
@@ -259,8 +339,6 @@ public class MainActivity extends Activity {
             mainHandler.post(() -> {
                 scanning = false;
                 lastCacheBytes = finalTotal;
-                scannedApps = finalScanned;
-                appsWithCache = finalWithCache;
                 totalText.setText(formatBytes(finalTotal));
                 detailsText.setText("تم فحص " + finalScanned + " تطبيقاً. تطبيقات لديها كاش: "
                         + finalWithCache + ". تعذّر فحص: " + finalFailed + ".\n\nأعلى التطبيقات استهلاكاً:\n" + topApps);
@@ -270,32 +348,104 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void requestSystemCacheClear() {
-        if (!hasAllFilesAccess()) {
-            openAllFilesSettings();
+    private void confirmCleanup() {
+        if (lastCacheBytes <= 0L) return;
+        new AlertDialog.Builder(this)
+                .setTitle("تنظيف كاش التطبيقات")
+                .setMessage("سيطلب التطبيق من أندرويد تحرير أكبر قدر ممكن من الكاش المؤهل.\n\nالحجم الذي أبلغ عنه النظام: "
+                        + formatBytes(lastCacheBytes) + "\n\nلن تُحذف بيانات التطبيقات أو الحسابات أو الصور الشخصية. قد لا يستطيع النظام تحرير كامل الحجم.")
+                .setNegativeButton("إلغاء", null)
+                .setPositiveButton("بدء التنظيف", (dialog, which) -> beginCleanup())
+                .show();
+    }
+
+    private void beginCleanup() {
+        if (!hasUsageAccess()) { openUsageSettings(); return; }
+        if (!isShizukuRunning()) {
+            detailsText.setText("Shizuku غير متصل. افتح Shizuku وشغّل الخدمة، ثم أعد المحاولة.");
+            refreshPermissions();
             return;
         }
+        if (!hasShizukuPermission()) {
+            cleanupPending = true;
+            try { Shizuku.requestPermission(REQUEST_SHIZUKU_PERMISSION); }
+            catch (RuntimeException e) { cleanupPending = false; detailsText.setText("تعذّر طلب إذن Shizuku: " + e.getMessage()); }
+            return;
+        }
+        cleanupPending = true;
+        bindCleanerService();
+    }
+
+    private void bindCleanerService() {
+        if (serviceBound && remoteService != null) { executeCleanup(); return; }
         try {
-            Intent intent = new Intent(StorageManager.ACTION_CLEAR_APP_CACHE);
-            startActivityForResult(intent, REQUEST_CLEAR_CACHE);
-        } catch (ActivityNotFoundException | SecurityException e) {
-            detailsText.setText("تعذّر فتح أداة تنظيف الكاش من النظام. تأكد من منح إذن إدارة الملفات وأن إصدار أندرويد يدعم العملية.");
+            Shizuku.bindUserService(userServiceArgs(), userServiceConnection);
+            detailsText.setText("جارٍ الاتصال بخدمة التنظيف الآمنة عبر Shizuku…");
+        } catch (RuntimeException e) {
+            cleanupPending = false;
+            detailsText.setText("تعذّر تشغيل خدمة التنظيف: " + e.getMessage());
+            refreshPermissions();
         }
     }
 
-    @Override
-    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
-        super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == REQUEST_CLEAR_CACHE) {
-            if (resultCode == RESULT_OK) {
-                totalText.setText("اكتمل طلب التنظيف");
-                detailsText.setText("أبلغ أندرويد أن عملية تنظيف الكاش اكتملت. أعد الفحص لمعرفة الحجم المتبقي.");
-                startScan();
-            } else {
-                detailsText.setText("لم يؤكد أندرويد اكتمال التنظيف. قد تكون ألغيت العملية أو حدث تعذّر.");
-            }
-        }
+    private void executeCleanup() {
+        if (!cleanupPending || remoteService == null || scanning) return;
+        cleanupPending = false;
+        scanning = true;
+        scanButton.setEnabled(false);
+        deleteButton.setEnabled(false);
+        totalText.setText("جارٍ تنظيف الكاش…");
+        detailsText.setText("يطلب التطبيق من أندرويد تنظيف ملفات الكاش المؤهلة. قد تستغرق العملية بعض الوقت.");
         refreshPermissions();
+
+        final long beforeFree;
+        final long targetFree;
+        try {
+            StatFs stat = new StatFs(Environment.getDataDirectory().getAbsolutePath());
+            beforeFree = stat.getAvailableBytes();
+            targetFree = safeAdd(beforeFree, lastCacheBytes);
+            availableBeforeCleanup = beforeFree;
+        } catch (RuntimeException e) {
+            scanning = false;
+            detailsText.setText("تعذّر قياس المساحة المتاحة: " + e.getMessage());
+            refreshPermissions();
+            return;
+        }
+
+        executor.execute(() -> {
+            String result;
+            try {
+                int serviceUid = remoteService.getUid();
+                if (serviceUid != 2000 && serviceUid != 0) {
+                    throw new SecurityException("Unexpected Shizuku service UID: " + serviceUid);
+                }
+                result = "service UID=" + serviceUid + "\n" + remoteService.trimCaches(targetFree);
+            } catch (Exception e) {
+                result = "ERROR: " + e.getClass().getSimpleName() + ": " + e.getMessage();
+            }
+            final String commandResult = result;
+            long afterFree = -1L;
+            try { afterFree = new StatFs(Environment.getDataDirectory().getAbsolutePath()).getAvailableBytes(); }
+            catch (RuntimeException ignored) { }
+            final long finalAfterFree = afterFree;
+            mainHandler.post(() -> {
+                scanning = false;
+                long recovered = (availableBeforeCleanup >= 0L && finalAfterFree >= 0L)
+                        ? Math.max(0L, finalAfterFree - availableBeforeCleanup) : -1L;
+                String msg = "انتهى طلب التنظيف عبر Shizuku.\n";
+                if (recovered >= 0L) msg += "الزيادة الفعلية في المساحة الحرة: " + formatBytes(recovered) + "\n";
+                msg += "نتيجة أمر النظام: " + commandResult;
+                totalText.setText("اكتمل طلب التنظيف");
+                detailsText.setText(msg + "\n\nجارٍ إعادة فحص الكاش المتبقي…");
+                refreshPermissions();
+                startScan();
+            });
+        });
+    }
+
+    private long safeAdd(long a, long b) {
+        if (b > 0L && a > Long.MAX_VALUE - b) return Long.MAX_VALUE;
+        return a + b;
     }
 
     private String formatBytes(long bytes) {
@@ -303,10 +453,7 @@ public class MainActivity extends Activity {
         double value = bytes;
         String[] units = {"بايت", "KB", "MB", "GB", "TB"};
         int unit = 0;
-        while (value >= 1024 && unit < units.length - 1) {
-            value /= 1024.0;
-            unit++;
-        }
+        while (value >= 1024 && unit < units.length - 1) { value /= 1024.0; unit++; }
         return new DecimalFormat("0.##").format(value) + " " + units[unit];
     }
 
