@@ -10,16 +10,19 @@
         android:name="android.permission.PACKAGE_USAGE_STATS"
         tools:ignore="ProtectedPermissions" />
 
-    <!-- Required by Android's ACTION_CLEAR_APP_CACHE flow on Android 11+. -->
-    <uses-permission
-        android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
-        tools:ignore="ScopedStorage" />
-
     <application
         android:allowBackup="false"
         android:label="منظّف الكاش"
         android:supportsRtl="true"
         android:theme="@style/AppTheme">
+
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:multiprocess="false"
+            android:enabled="true"
+            android:exported="true"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
         <activity
             android:name=".MainActivity"
             android:exported="true">
@@ -29,4 +32,7 @@
             </intent-filter>
         </activity>
     </application>
+    <queries>
+        <package android:name="moe.shizuku.privileged.api" />
+    </queries>
 </manifest>
